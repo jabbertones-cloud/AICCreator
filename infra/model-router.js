@@ -4,6 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const Anthropic = require("@anthropic-ai/sdk");
+const Ajv = require("ajv");
 const pg = require("./postgres");
 const { normalizeConfidence, parseMaybeJson } = require("./confidence");
 
@@ -33,6 +34,31 @@ const MODEL_ROUTING_EXTRA_PROVIDERS = String(process.env.MODEL_ROUTING_EXTRA_PRO
   .split(",")
   .map((x) => x.trim().toLowerCase())
   .filter(Boolean);
+
+const CLOUDFLARE_API_BASE = String(process.env.CLOUDFLARE_API_BASE || "https://api.cloudflare.com/client/v4").replace(/\/+$/, "");
+const WORKERS_AI_DEFAULT_MODEL = process.env.WORKERS_AI_MODEL || "@cf/openai/gpt-oss-20b";
+const WORKERS_AI_FALLBACK_MODEL = process.env.WORKERS_AI_FALLBACK_MODEL || "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const OPENROUTER_BASE_URL = String(process.env.OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
+const OPENROUTER_FREE_MODELS = String(
+  process.env.OPENROUTER_FREE_MODELS ||
+    "particle-ai/particle-1:free,nvidia/nemotron-3-ultra-550b-a55b:free"
+)
+  .split(",")
+  .map((x) => x.trim())
+  .filter((x) => x.endsWith(":free"));
+const OPENROUTER_DAILY_REQUEST_CAP = Math.max(1, toInt(process.env.OPENROUTER_DAILY_REQUEST_CAP, 900));
+const WORKERS_AI_DAILY_NEURON_CAP = Math.max(1, toInt(process.env.WORKERS_AI_DAILY_NEURON_CAP, 10000));
+const COUNTER_PATH = process.env.MODEL_ROUTER_COUNTER_PATH ||
+  path.join(__dirname, "..", ".runtime", "model-router-daily-counters.json");
+
+// Neurons per token, from Cloudflare Workers AI published rates.
+const WORKERS_AI_NEURON_RATES = {
+  "@cf/openai/gpt-oss-20b": { in: 18182 / 1e6, out: 27273 / 1e6 },
+  "@cf/meta/llama-3.3-70b-instruct-fp8-fast": { in: 26668 / 1e6, out: 204805 / 1e6 },
+};
+
+const ajv = new Ajv({ allErrors: true, strict: false });
+const _schemaValidators = new Map();
 
 const POLICY_PATH = path.join(__dirname, "..", "config", "model-routing-policy.json");
 const SHARED_INDEX_KNOWLEDGE_PATH = path.join(__dirname, "..", "reports", "index-knowledge-latest.json");
@@ -98,6 +124,24 @@ const MODELS = {
   },
   api_sonnet: { provider: "anthropic", model: process.env.ANTHROPIC_MODEL_SONNET || "claude-sonnet-4-6", label: "Anthropic/Sonnet", cost_per_1k: [0.003, 0.015] },
   api_opus: { provider: "anthropic", model: process.env.ANTHROPIC_MODEL_OPUS || "claude-opus-4-6", label: "Anthropic/Opus", cost_per_1k: [0.015, 0.075] },
+  workers_ai: {
+    provider: "workers_ai",
+    model: WORKERS_AI_DEFAULT_MODEL,
+    label: "Cloudflare/Workers-AI",
+    cost_per_1k: [0, 0],
+  },
+  workers_ai_llama: {
+    provider: "workers_ai",
+    model: WORKERS_AI_FALLBACK_MODEL,
+    label: "Cloudflare/Workers-AI-Llama-Fallback",
+    cost_per_1k: [0, 0],
+  },
+  openrouter_free: {
+    provider: "openrouter_free",
+    model: OPENROUTER_FREE_MODELS[0] || "particle-ai/particle-1:free",
+    label: "OpenRouter/Free",
+    cost_per_1k: [0, 0],
+  },
 };
 
 const PROVIDER_MODEL_PREFS = {
@@ -112,6 +156,8 @@ const PROVIDER_MODEL_PREFS = {
   deepseek: ["deepseek_chat", "deepseek_reasoner"],
   gemini: ["gemini_flash", "gemini_pro"],
   anthropic: ["api_haiku", "api_sonnet", "api_opus"],
+  workers_ai: ["workers_ai", "workers_ai_llama"],
+  openrouter_free: ["openrouter_free"],
 };
 
 const TASK_MODEL_OVERRIDES = {
@@ -119,21 +165,21 @@ const TASK_MODEL_OVERRIDES = {
   orchestrate: { deepseek: "deepseek_reasoner", openai: "openai_codex", anthropic: "api_opus" },
   plan: { deepseek: "deepseek_reasoner", openai: "openai_codex", anthropic: "api_sonnet" },
   qa_spec: { ollama: "ollama_qwen3_coder_30b", deepseek: "deepseek_reasoner", openai: "openai_codex", anthropic: "api_sonnet" },
-  judge: { ollama: "ollama_deepseek_r1", deepseek: "deepseek_reasoner", gemini: "gemini_flash", openai: "openai_mini", anthropic: "api_haiku" },
-  triage: { ollama: "ollama_deepseek_r1", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_mini", anthropic: "api_haiku" },
-  classify: { ollama: "ollama_llama3", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_mini", anthropic: "api_haiku" },
-  analyze_content: { ollama: "ollama_qwen3_14b", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
+  judge: { ollama: "ollama_deepseek_r1", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_reasoner", gemini: "gemini_flash", openai: "openai_mini", anthropic: "api_haiku" },
+  triage: { ollama: "ollama_deepseek_r1", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_mini", anthropic: "api_haiku" },
+  classify: { ollama: "ollama_llama3", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_mini", anthropic: "api_haiku" },
+  analyze_content: { ollama: "ollama_qwen3_14b", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
   site_audit: { deepseek: "deepseek_reasoner", gemini: "gemini_pro", openai: "openai_codex", anthropic: "api_sonnet" },
   site_fix_plan: { deepseek: "deepseek_reasoner", gemini: "gemini_pro", openai: "openai_codex", anthropic: "api_sonnet" },
   site_extract_patterns: { deepseek: "deepseek_chat", gemini: "gemini_flash", anthropic: "api_sonnet" },
-  copy_research_pack: { deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
-  copy_critique: { deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
-  copy_improve: { deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
-  copy_lab_run: { deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
-  website_content_generator: { deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
-  social_media_copywriter: { deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
-  generate_copy: { deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
-  aicreator: { deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
+  copy_research_pack: { ollama: "ollama_qwen3_14b", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
+  copy_critique: { ollama: "ollama_qwen3_14b", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
+  copy_improve: { ollama: "ollama_qwen3_14b", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
+  copy_lab_run: { ollama: "ollama_qwen3_14b", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
+  website_content_generator: { ollama: "ollama_qwen3_14b", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
+  social_media_copywriter: { ollama: "ollama_qwen3_14b", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
+  generate_copy: { ollama: "ollama_qwen3_14b", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
+  aicreator: { ollama: "ollama_qwen3_14b", workers_ai: "workers_ai", openrouter_free: "openrouter_free", deepseek: "deepseek_chat", gemini: "gemini_flash", openai: "openai_qwen35", anthropic: "api_sonnet" },
 };
 
 const AI_TASK_TYPES = new Set([
@@ -180,6 +226,181 @@ function geminiApiKey() {
     process.env.GEMINI_KEY ||
     ""
   ).trim();
+}
+
+function cloudflareApiToken() {
+  return String(process.env.CLOUDFLARE_API_TOKEN || "").trim();
+}
+
+function cloudflareAccountId() {
+  return String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+}
+
+function openrouterApiKey() {
+  return String(process.env.OPENROUTER_API_KEY || "").trim();
+}
+
+function redactSecrets(value) {
+  let out = String(value || "");
+  const secrets = [cloudflareApiToken(), openrouterApiKey(), process.env.OPENAI_API_KEY, process.env.ANTHROPIC_API_KEY]
+    .map((s) => String(s || "").trim())
+    .filter((s) => s.length >= 8);
+  for (const secret of secrets) {
+    out = out.split(secret).join("[redacted]");
+  }
+  return out;
+}
+
+function ollamaConfigured() {
+  return Boolean(String(process.env.OLLAMA_HOST || process.env.OLLAMA_HOSTS || "").trim());
+}
+
+function utcDayStamp(d = new Date()) {
+  return d.toISOString().slice(0, 10);
+}
+
+function emptyDailyCounters() {
+  return { day: utcDayStamp(), openrouter_requests: 0, workers_ai_neurons: 0 };
+}
+
+let _dailyCounters = emptyDailyCounters();
+
+function loadDailyCounters() {
+  const today = utcDayStamp();
+  if (_dailyCounters.day !== today) _dailyCounters = emptyDailyCounters();
+  try {
+    if (fs.existsSync(COUNTER_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(COUNTER_PATH, "utf8"));
+      if (parsed && parsed.day === today) {
+        _dailyCounters = {
+          day: today,
+          openrouter_requests: Number(parsed.openrouter_requests || 0),
+          workers_ai_neurons: Number(parsed.workers_ai_neurons || 0),
+        };
+      }
+    }
+  } catch (_) {}
+  return _dailyCounters;
+}
+
+function saveDailyCounters() {
+  try {
+    fs.mkdirSync(path.dirname(COUNTER_PATH), { recursive: true });
+    fs.writeFileSync(COUNTER_PATH, JSON.stringify(_dailyCounters));
+  } catch (_) {}
+}
+
+function resetDailyCounters() {
+  _dailyCounters = emptyDailyCounters();
+  saveDailyCounters();
+  return { ..._dailyCounters };
+}
+
+function getDailyCounters() {
+  return { ...loadDailyCounters() };
+}
+
+function setDailyCounters( partial ) {
+  loadDailyCounters();
+  if (partial && typeof partial === "object") {
+    if (partial.openrouter_requests != null) _dailyCounters.openrouter_requests = Number(partial.openrouter_requests) || 0;
+    if (partial.workers_ai_neurons != null) _dailyCounters.workers_ai_neurons = Number(partial.workers_ai_neurons) || 0;
+  }
+  saveDailyCounters();
+  return { ..._dailyCounters };
+}
+
+function incrementOpenRouterRequests(n = 1) {
+  loadDailyCounters();
+  _dailyCounters.openrouter_requests += Math.max(0, Number(n) || 0);
+  saveDailyCounters();
+  return _dailyCounters.openrouter_requests;
+}
+
+function addWorkersAiNeurons(n) {
+  loadDailyCounters();
+  _dailyCounters.workers_ai_neurons += Math.max(0, Number(n) || 0);
+  saveDailyCounters();
+  return _dailyCounters.workers_ai_neurons;
+}
+
+function openRouterCapReached() {
+  return loadDailyCounters().openrouter_requests >= OPENROUTER_DAILY_REQUEST_CAP;
+}
+
+function workersAiCapReached() {
+  return loadDailyCounters().workers_ai_neurons >= WORKERS_AI_DAILY_NEURON_CAP;
+}
+
+function estimateTokensFromText(text) {
+  const chars = String(text || "").length;
+  return Math.max(1, Math.ceil(chars / 4));
+}
+
+function neuronsFromUsage(modelId, usage, tokensIn, tokensOut, text) {
+  const reported = Number(
+    usage?.neurons ??
+    usage?.total_neurons ??
+    usage?.neuron_count ??
+    usage?.neurons_used
+  );
+  if (Number.isFinite(reported) && reported > 0) return reported;
+
+  let tin = Number(tokensIn || usage?.prompt_tokens || usage?.input_tokens || 0);
+  let tout = Number(tokensOut || usage?.completion_tokens || usage?.output_tokens || 0);
+  if (!tin && !tout) {
+    tin = estimateTokensFromText(text);
+    tout = estimateTokensFromText(text);
+  }
+  const rates = WORKERS_AI_NEURON_RATES[modelId] || { in: 26668 / 1e6, out: 204805 / 1e6 };
+  return Math.max(1, tin * rates.in + tout * rates.out);
+}
+
+const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
+const PRIVATE_HINT_RE = /\b(lead_id|leads table|fetch_leads|call transcript|phone call|inbound call|client docs?|client document|customer email)\b/i;
+
+function messageBlob(systemPrompt, userMsg) {
+  const user = typeof userMsg === "string" ? userMsg : JSON.stringify(userMsg || "");
+  return `${systemPrompt || ""}\n${user}`;
+}
+
+function carriesPrivateData(taskType, systemPrompt, userMsg, opts = {}, policy = {}) {
+  if (opts.private_data === true || opts.contains_private_data === true) return true;
+  if (policy.private_data === true || policy.workers_ai_only === true) return true;
+  const blob = messageBlob(systemPrompt, userMsg);
+  if (EMAIL_RE.test(blob)) return true;
+  if (PRIVATE_HINT_RE.test(blob)) return true;
+  const task = String(taskType || "").toLowerCase();
+  if (/(^|_)(email|lead|leads|call|calls)(_|$)/.test(task)) return true;
+  return false;
+}
+
+function stripMarkdownFences(text) {
+  if (typeof text !== "string") return "";
+  let cleaned = text.trim();
+  const match = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (match) cleaned = match[1].trim();
+  return cleaned;
+}
+
+function schemaForTask(taskType, policy) {
+  if (policy?.json_schema && typeof policy.json_schema === "object") return policy.json_schema;
+  const fromPolicy = loadRoutingPolicy()?.task_schemas?.[taskType];
+  if (fromPolicy && typeof fromPolicy === "object") return fromPolicy;
+  return { type: ["object", "array"] };
+}
+
+function validateAgainstTaskSchema(taskType, policy, parsed) {
+  if (parsed == null) return { ok: false, reason: "parse_error" };
+  const schema = schemaForTask(taskType, policy);
+  const key = JSON.stringify(schema);
+  let validate = _schemaValidators.get(key);
+  if (!validate) {
+    validate = ajv.compile(schema);
+    _schemaValidators.set(key, validate);
+  }
+  const ok = validate(parsed);
+  return ok ? { ok: true, reason: null } : { ok: false, reason: "schema_error", errors: validate.errors };
 }
 
 function envBool(name, fallback = false) {
@@ -423,6 +644,11 @@ function providerChainForTask(taskType, policy, opts = {}) {
     providers.push("anthropic");
   }
 
+  if (opts.private_data) {
+    providers = providers.filter((p) => p === "ollama" || p === "workers_ai");
+    if (!providers.includes("workers_ai")) providers.push("workers_ai");
+  }
+
   // Dynamic Budget Throttling: Degraded Operation Mode
   // If at 90% of daily budget, force all tasks to Ollama (free compute) regardless of primary provider
   // This is an autonomous improvement to prevent budget overruns
@@ -456,6 +682,9 @@ function providerChainForTask(taskType, policy, opts = {}) {
     const forcedDef = MODELS[opts.force_model];
     if (!forcedDef) {
       throw new Error(`Unknown force_model: ${opts.force_model}`);
+    }
+    if (opts.private_data && forcedDef.provider !== "ollama" && forcedDef.provider !== "workers_ai") {
+      throw new Error("Private data tasks are workers_ai-only and cannot force a third-party provider");
     }
     return [{ provider: forcedDef.provider, model_key: opts.force_model, forced: true }];
   }
@@ -525,6 +754,8 @@ function providerConfigured(provider) {
     case "deepseek": return !!deepseekApiKey();
     case "gemini": return !!geminiApiKey();
     case "anthropic": return !!process.env.ANTHROPIC_API_KEY;
+    case "workers_ai": return !!(cloudflareApiToken() && cloudflareAccountId());
+    case "openrouter_free": return !!openrouterApiKey();
     default: return false;
   }
 }
@@ -660,6 +891,12 @@ function budgetBlocked(modelKey, taskType, policy, snapshot, opts = {}) {
   }
   if (def.provider === "anthropic" && !ANTHROPIC_ALLOWED) {
     return { blocked: true, reason: "anthropic_disabled" };
+  }
+  if (def.provider === "openrouter_free" && openRouterCapReached()) {
+    return { blocked: true, reason: "openrouter_daily_request_cap" };
+  }
+  if (def.provider === "workers_ai" && workersAiCapReached()) {
+    return { blocked: true, reason: "workers_ai_daily_neuron_cap" };
   }
 
   // 3) codex subclass cap
@@ -920,6 +1157,185 @@ async function callAnthropic(modelDef, systemPrompt, userMsg, opts = {}) {
   };
 }
 
+function extractWorkersAiText(data) {
+  const result = data?.result ?? data;
+  if (!result) return "";
+  if (typeof result === "string") return result;
+  if (typeof result.response === "string") return result.response;
+  if (typeof result.output_text === "string") return result.output_text;
+  const choice = result?.choices?.[0]?.message?.content;
+  if (typeof choice === "string") return choice;
+  if (Array.isArray(result.output)) {
+    const texts = [];
+    for (const item of result.output) {
+      if (typeof item?.content === "string") texts.push(item.content);
+      if (Array.isArray(item?.content)) {
+        for (const part of item.content) {
+          if (typeof part?.text === "string") texts.push(part.text);
+        }
+      }
+    }
+    if (texts.length) return texts.join("");
+  }
+  return "";
+}
+
+async function callWorkersAI(modelDef, systemPrompt, userMsg, opts = {}) {
+  const token = cloudflareApiToken();
+  const accountId = cloudflareAccountId();
+  if (!token) throw new Error("CLOUDFLARE_API_TOKEN not set");
+  if (!accountId) throw new Error("CLOUDFLARE_ACCOUNT_ID not set");
+  if (workersAiCapReached()) {
+    const err = new Error("Workers AI daily neuron cap reached");
+    err.status = 429;
+    throw err;
+  }
+
+  const sanitizedUserMsg = sanitizeMultimodalContent(userMsg);
+  const endpoint = `${CLOUDFLARE_API_BASE}/accounts/${encodeURIComponent(accountId)}/ai/run/${modelDef.model}`;
+  const started = Date.now();
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messages: [
+          ...(systemPrompt ? [{ role: "system", content: systemPrompt }] : []),
+          { role: "user", content: sanitizedUserMsg },
+        ],
+        temperature: opts.temperature ?? 0.1,
+        max_tokens: opts.max_tokens || 1200,
+      }),
+      signal: AbortSignal.timeout(opts.timeout_ms || 60000),
+    });
+  } catch (err) {
+    const wrapped = new Error(`Workers AI network error: ${redactSecrets(err?.message || "error")}`);
+    wrapped.status = err?.status || 503;
+    throw wrapped;
+  }
+  const latency_ms = Date.now() - started;
+
+  let data;
+  try {
+    data = await res.json();
+  } catch (err) {
+    addWorkersAiNeurons(neuronsFromUsage(modelDef.model, null, 0, 0, ""));
+    const parseErr = new Error("Workers AI invalid JSON");
+    parseErr.status = res.status || 502;
+    throw parseErr;
+  }
+
+  const usage = data?.result?.usage || data?.usage || {};
+  const text = extractWorkersAiText(data);
+  const tokens_in = Number(usage.prompt_tokens || usage.input_tokens || 0);
+  const tokens_out = Number(usage.completion_tokens || usage.output_tokens || 0);
+  addWorkersAiNeurons(neuronsFromUsage(modelDef.model, usage, tokens_in, tokens_out, text));
+
+  if (!res.ok || data?.success === false) {
+    const err = new Error(`Workers AI ${res.status}: ${redactSecrets(data?.errors?.[0]?.message || data?.error?.message || "request failed")}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  return {
+    text,
+    tokens_in,
+    tokens_out,
+    cost_usd: 0,
+    latency_ms,
+  };
+}
+
+function extractOpenRouterContent(payload) {
+  if (!payload || !Array.isArray(payload.choices) || payload.choices.length === 0) return "";
+  const choice = payload.choices[0];
+  if (!choice || !choice.message) return "";
+  const content = choice.message.content;
+  return typeof content === "string" ? content : "";
+}
+
+async function callOpenRouterFree(modelDef, systemPrompt, userMsg, opts = {}) {
+  const apiKey = openrouterApiKey();
+  if (!apiKey) throw new Error("OPENROUTER_API_KEY not set");
+  const sanitizedUserMsg = sanitizeMultimodalContent(userMsg);
+  const models = OPENROUTER_FREE_MODELS.length ? OPENROUTER_FREE_MODELS : [modelDef.model];
+  const failures = [];
+  const started = Date.now();
+
+  for (const model of models) {
+    if (openRouterCapReached()) {
+      const err = new Error("OpenRouter daily request cap reached");
+      err.status = 429;
+      throw err;
+    }
+    incrementOpenRouterRequests(1);
+
+    let response;
+    try {
+      response = await fetch(`${OPENROUTER_BASE_URL}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          temperature: opts.temperature ?? 0.1,
+          max_tokens: opts.max_tokens || 1200,
+          usage: { include: true },
+          messages: [
+            ...(systemPrompt ? [{ role: "system", content: systemPrompt }] : []),
+            { role: "user", content: sanitizedUserMsg },
+          ],
+        }),
+        signal: AbortSignal.timeout(opts.timeout_ms || 60000),
+      });
+    } catch (err) {
+      failures.push(`${model}: network error`);
+      continue;
+    }
+
+    if (!response || !response.ok) {
+      const status = response ? response.status : 0;
+      failures.push(`${model}: HTTP ${status || "no response"}`);
+      if (status === 404 || status === 429) continue;
+      continue;
+    }
+
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (_) {
+      failures.push(`${model}: invalid JSON`);
+      continue;
+    }
+
+    const text = extractOpenRouterContent(payload);
+    if (!text || !text.trim()) {
+      failures.push(`${model}: empty content`);
+      continue;
+    }
+
+    const usage = payload?.usage || {};
+    return {
+      text,
+      tokens_in: Number(usage.prompt_tokens || 0),
+      tokens_out: Number(usage.completion_tokens || 0),
+      cost_usd: 0,
+      latency_ms: Date.now() - started,
+      model_id: payload.model || model,
+    };
+  }
+
+  const err = new Error(`OpenRouter free models failed (${failures.join("; ")})`);
+  err.status = 502;
+  throw err;
+}
+
 async function callProvider(modelKey, systemPrompt, userMsg, opts = {}) {
   const modelDef = MODELS[modelKey];
   if (!modelDef) throw new Error(`Unknown model key: ${modelKey}`);
@@ -929,6 +1345,8 @@ async function callProvider(modelKey, systemPrompt, userMsg, opts = {}) {
     case "deepseek": return callDeepSeek(modelDef, systemPrompt, userMsg, opts);
     case "gemini": return callGemini(modelDef, systemPrompt, userMsg, opts);
     case "anthropic": return callAnthropic(modelDef, systemPrompt, userMsg, opts);
+    case "workers_ai": return callWorkersAI(modelDef, systemPrompt, userMsg, opts);
+    case "openrouter_free": return callOpenRouterFree(modelDef, systemPrompt, userMsg, opts);
     default: throw new Error(`Unsupported provider: ${modelDef.provider}`);
   }
 }
@@ -1038,9 +1456,14 @@ function parseJsonStrict(text) {
 async function runRoute(taskType, systemPrompt, userMsg, opts = {}) {
   const policy = policyForTask(taskType, opts);
   const budget = await refreshBudgetSnapshot();
+  const privateData = carriesPrivateData(taskType, systemPrompt, userMsg, opts, policy);
   
   // Pass budget snapshot to providerChainForTask for degraded mode detection
-  const providerChain = providerChainForTask(taskType, policy, { ...opts, budget_snapshot: budget });
+  const providerChain = providerChainForTask(taskType, policy, {
+    ...opts,
+    budget_snapshot: budget,
+    private_data: privateData,
+  });
   const perProviderAttempts = Math.max(1, Number(policy.max_retries_per_provider || 1) + 1);
   const maxAttemptsTotal = Math.max(3, providerChain.length * perProviderAttempts);
   let attempts = 0;
@@ -1102,14 +1525,28 @@ async function runRoute(taskType, systemPrompt, userMsg, opts = {}) {
           json_mode: policy.json_required,
         });
 
-        let parsedJson = maybeJson(llm.text);
+        let parsedJson = maybeJson(stripMarkdownFences(llm.text) || llm.text);
+        if (!parsedJson) parsedJson = maybeJson(llm.text);
 
-        if (policy.json_required && !parsedJson && providerAttempts < maxProviderAttempts) {
+        let schemaCheck = policy.json_required
+          ? validateAgainstTaskSchema(taskType, policy, parsedJson)
+          : { ok: true };
+
+        if (policy.json_required && !schemaCheck.ok && providerAttempts < maxProviderAttempts) {
           // one repair retry same provider
-          incCounter(telemetry.routing_fallback_reason, "parse_error");
-          fallbackReasons.push("parse_error");
-          userMsg = `${userMsg}\n\nIMPORTANT: Return ONLY strict valid JSON. No markdown, no prose.`;
+          const reason = parsedJson ? "schema_error" : "parse_error";
+          incCounter(telemetry.routing_fallback_reason, reason);
+          fallbackReasons.push(reason);
+          userMsg = `${userMsg}\n\nIMPORTANT: Return ONLY strict valid JSON matching the required schema. No markdown, no prose.`;
           continue;
+        }
+
+        if (policy.json_required && !schemaCheck.ok) {
+          const reason = parsedJson ? "schema_error" : "parse_error";
+          incCounter(telemetry.routing_fallback_reason, reason);
+          fallbackReasons.push(reason);
+          lastErr = new Error(`JSON ${reason} from ${node.model_key}`);
+          break; // next provider
         }
 
         const confidence = confidenceFor(taskType, policy, { ...llm, json: parsedJson }, opts);
@@ -1259,11 +1696,19 @@ async function chatJson(taskType, systemPrompt, userMsg, opts = {}) {
     }
   }
 
+  const policy = policyForTask(taskType, { ...opts, json_mode: true });
+  const schemaCheck = validateAgainstTaskSchema(taskType, policy, result.json);
+  if (!schemaCheck.ok) {
+    const e = new Error(`[model-router] JSON schema rejected after routing (${result.model_key})`);
+    e.code = "SCHEMA_ERROR";
+    throw e;
+  }
+
   return result;
 }
 
 async function status() {
-  const providers = ["ollama", "openai", "deepseek", "gemini", "anthropic"];
+  const providers = ["ollama", "workers_ai", "openrouter_free", "openai", "deepseek", "gemini", "anthropic"];
   const out = {};
   for (const p of providers) {
     out[p] = {
@@ -1272,6 +1717,7 @@ async function status() {
     };
   }
   out.budgets = await refreshBudgetSnapshot();
+  out.daily_counters = getDailyCounters();
   return out;
 }
 
@@ -1297,7 +1743,10 @@ function routingStats() {
       gemini: GEMINI_DAILY_BUDGET_USD,
       codex: OPENAI_CODEX_DAILY_BUDGET_USD,
       anthropic: ANTHROPIC_DAILY_BUDGET_USD,
+      openrouter_requests: OPENROUTER_DAILY_REQUEST_CAP,
+      workers_ai_neurons: WORKERS_AI_DAILY_NEURON_CAP,
     },
+    daily_counters: getDailyCounters(),
     flags: {
       ROUTER_POLICY_ENFORCE,
       ROUTER_BUDGET_HARD_BLOCK,
@@ -1321,4 +1770,10 @@ module.exports = {
   routingStats,
   MODELS,
   TASK_ROUTE,
+  resetDailyCounters,
+  getDailyCounters,
+  setDailyCounters,
+  carriesPrivateData,
+  providerChainForTask,
+  policyForTask,
 };
