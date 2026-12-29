@@ -19,8 +19,11 @@
   "task_policies": {
     "classify": {
       "task_type": "classify",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -104,8 +107,11 @@
     },
     "analyze_content": {
       "task_type": "analyze_content",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -121,8 +127,11 @@
     },
     "generate_copy": {
       "task_type": "generate_copy",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -138,8 +147,11 @@
     },
     "aicreator": {
       "task_type": "aicreator",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -155,8 +167,11 @@
     },
     "copy_research_pack": {
       "task_type": "copy_research_pack",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -172,8 +187,11 @@
     },
     "copy_critique": {
       "task_type": "copy_critique",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -189,8 +207,11 @@
     },
     "copy_improve": {
       "task_type": "copy_improve",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -206,8 +227,11 @@
     },
     "copy_lab_run": {
       "task_type": "copy_lab_run",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -223,8 +247,11 @@
     },
     "website_content_generator": {
       "task_type": "website_content_generator",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -240,8 +267,11 @@
     },
     "social_media_copywriter": {
       "task_type": "social_media_copywriter",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -257,8 +287,11 @@
     },
     "triage": {
       "task_type": "triage",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -325,8 +358,11 @@
     },
     "judge": {
       "task_type": "judge",
-      "primary_provider": "openai",
+      "primary_provider": "ollama",
       "fallback_chain": [
+        "workers_ai",
+        "openrouter_free",
+        "openai",
         "deepseek",
         "gemini",
         "anthropic"
@@ -350,13 +386,102 @@
         "anthropic"
       ],
       "max_latency_ms": 300000,
-      "min_confidence": 0.0,
+      "min_confidence": 0,
       "json_required": false,
       "max_retries_per_provider": 1,
       "budget_class": "openai",
       "cache_ttl_sec": 0,
       "cacheable": false,
       "critical": true
+    }
+  },
+  "task_schemas": {
+    "classify": {
+      "type": "object",
+      "required": [
+        "tags"
+      ],
+      "properties": {
+        "tags": {
+          "type": "array"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "triage": {
+      "type": "object",
+      "required": [
+        "diagnosis"
+      ],
+      "properties": {
+        "diagnosis": {
+          "type": "string"
+        },
+        "confidence": {
+          "type": "number"
+        }
+      }
+    },
+    "judge": {
+      "type": "object",
+      "minProperties": 1
+    },
+    "analyze_content": {
+      "type": "object",
+      "minProperties": 1
+    },
+    "generate_copy": {
+      "type": "object",
+      "minProperties": 1
+    },
+    "aicreator": {
+      "type": "object",
+      "minProperties": 1
+    },
+    "copy_research_pack": {
+      "type": "object",
+      "required": [
+        "research_summary"
+      ]
+    },
+    "copy_critique": {
+      "type": "object",
+      "required": [
+        "scores"
+      ]
+    },
+    "copy_improve": {
+      "type": "object",
+      "required": [
+        "body_md"
+      ]
+    },
+    "copy_lab_run": {
+      "type": "object",
+      "required": [
+        "body_md"
+      ]
+    },
+    "website_content_generator": {
+      "type": "object",
+      "minProperties": 1
+    },
+    "social_media_copywriter": {
+      "type": "object",
+      "required": [
+        "posts"
+      ]
     }
   }
 }
